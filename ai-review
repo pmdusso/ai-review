@@ -966,6 +966,7 @@ agent_in_array() {
 validate_dependencies() {
   local missing=()
   local unauth=()
+  local substituted=0
   local agent
   local cli
   local available_agents=()
@@ -978,6 +979,7 @@ validate_dependencies() {
         if ! agent_in_array "gemini" ${available_agents[@]+"${available_agents[@]}"} "${AGENT_LIST[@]}"; then
           echo "Warning: 'agy' not installed; substituting 'gemini' (${GEMINI_MODEL}) for Google coverage." >&2
           available_agents+=("gemini")
+          substituted=1
           continue
         fi
       fi
@@ -989,6 +991,7 @@ validate_dependencies() {
           if command -v "$(agent_cli "$fb")" >/dev/null 2>&1 && agent_auth_check "$fb"; then
             echo "Warning: '${agent}' not installed; fast preset falling back to '${fb}'." >&2
             available_agents+=("$fb")
+            substituted=1
             fb_found=1
             break
           fi
@@ -1008,6 +1011,7 @@ validate_dependencies() {
             if command -v "$(agent_cli "$fb")" >/dev/null 2>&1 && agent_auth_check "$fb"; then
               echo "Warning: 'agy' not authenticated in this shell; fast preset falling back to '${fb}'." >&2
               available_agents+=("$fb")
+              substituted=1
               fb_found=1
               break
             fi
@@ -1016,6 +1020,7 @@ validate_dependencies() {
         elif command -v gemini >/dev/null 2>&1 && ! agent_in_array "gemini" ${available_agents[@]+"${available_agents[@]}"} "${AGENT_LIST[@]}"; then
           echo "Warning: 'agy' not authenticated in this shell; substituting 'gemini' (${GEMINI_MODEL}) for Google coverage." >&2
           available_agents+=("gemini")
+          substituted=1
           continue
         fi
       fi
@@ -1025,7 +1030,7 @@ validate_dependencies() {
     fi
   done
 
-  if [[ "${#missing[@]}" -gt 0 || "${#unauth[@]}" -gt 0 ]]; then
+  if [[ "${#missing[@]}" -gt 0 || "${#unauth[@]}" -gt 0 || "$substituted" -eq 1 ]]; then
     if agents_are_soft_preset; then
       if [[ "${#missing[@]}" -gt 0 ]]; then
         echo "Warning: Preset agents not installed (skipped): ${missing[*]}" >&2
