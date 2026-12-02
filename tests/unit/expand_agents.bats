@@ -59,6 +59,17 @@ load '../helpers/setup'
   [[ "$output" == *"not authenticated"* ]]
 }
 
+@test "padrao substitutes gemini when agy is unauthenticated in subshell" {
+  export MOCK_AGY_UNAUTH=1
+  run ai_review --dry-run -l padrao -s "OK" <<< "content"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"substituting 'gemini'"* ]]
+  [[ "$output" == *"- codex:"* ]]
+  [[ "$output" == *"- claude:"* ]]
+  [[ "$output" == *"- gemini:"* ]]
+  [[ "$output" != *"- agy:"* ]]
+}
+
 @test "unknown agent or level fails with exit 2" {
   run ai_review --dry-run -a nope -s "OK" <<< "content"
   [ "$status" -eq 2 ]

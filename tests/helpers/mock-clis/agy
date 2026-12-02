@@ -4,5 +4,13 @@ if [[ "${1:-}" == "--version" ]]; then
   echo "1.5.21-mock"
   exit 0
 fi
+if [[ "${1:-}" == "models" ]]; then
+  if [[ "${MOCK_AGY_UNAUTH:-0}" -eq 1 ]]; then
+    echo "Error: Please sign in to view available models."
+    exit 1
+  fi
+  echo "gemini-4-carbon-high"
+  exit 0
+fi
 echo "mock agy review OK"
 exit 0

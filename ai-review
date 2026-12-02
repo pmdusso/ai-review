@@ -409,6 +409,14 @@ agent_env_var() {
 agent_auth_check() {
   local agent="$1"
   case "$agent" in
+    agy)
+      local models_out=""
+      models_out="$(agy models </dev/null 2>&1 || true)"
+      if printf '%s' "$models_out" | grep -qiE "Please sign in|Authentication required"; then
+        return 1
+      fi
+      return 0
+      ;;
     cursor)
       if [[ -n "${CURSOR_API_KEY:-}" || -n "${CURSOR_AUTH_TOKEN:-}" ]]; then
         return 0
@@ -991,6 +999,26 @@ validate_dependencies() {
     elif [[ "$agent" == "kimi" ]] && ! command -v jq >/dev/null 2>&1; then
       missing+=("$agent (jq missing)")
     elif ! agent_auth_check "$agent"; then
+      # In soft presets, if 'agy' lacks auth in this shell, fall back cleanly to 'gemini' or fast cascade
+      if [[ "$agent" == "agy" ]] && agents_are_soft_preset; then
+        if [[ "$SERVICE_LEVEL" == "fast" ]]; then
+          local fb
+          local fb_found=0
+          for fb in gemini qwen codex claude; do
+            if command -v "$(agent_cli "$fb")" >/dev/null 2>&1 && agent_auth_check "$fb"; then
+              echo "Warning: 'agy' not authenticated in this shell; fast preset falling back to '${fb}'." >&2
+              available_agents+=("$fb")
+              fb_found=1
+              break
+            fi
+          done
+          [[ "$fb_found" -eq 1 ]] && continue
+        elif command -v gemini >/dev/null 2>&1 && ! agent_in_array "gemini" ${available_agents[@]+"${available_agents[@]}"} "${AGENT_LIST[@]}"; then
+          echo "Warning: 'agy' not authenticated in this shell; substituting 'gemini' (${GEMINI_MODEL}) for Google coverage." >&2
+          available_agents+=("gemini")
+          continue
+        fi
+      fi
       unauth+=("$agent")
     else
       available_agents+=("$agent")
