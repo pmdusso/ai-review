@@ -125,7 +125,7 @@ if [[ "${#missing[@]}" -gt 0 ]]; then
 fi
 
 echo "==> Checking agent CLIs (optional)"
-for cli in gemini codex auggie mmx qwen claude; do
+for cli in codex claude agy gemini kimi cursor-agent qwen; do
   if command -v "$cli" >/dev/null 2>&1; then
     echo "  ok: $cli"
   else
@@ -136,10 +136,10 @@ done
 export PATH="$BIN_DIR:$PATH"
 echo "==> Validating"
 ai-review --version
-ai-review --list-agents
+ai-review --doctor
 
 echo "==> Install complete."
-printf '%s\n' "Quick test:  printf 'ok\\n' | ai-review --dry-run -a fast -s 'Responda OK.'"
+printf '%s\n' "Quick test:  printf 'ok\\n' | ai-review --dry-run -l padrao -s 'Responda OK.'"
 printf '%s\n' "Full setup:  see $INSTALL_DIR/docs/install.md"
 if [[ "$INSTALL_SKILLS" -eq 1 ]]; then
   printf '%s\n' "Skills: restart Claude Code / Codex to pick up ai-review."

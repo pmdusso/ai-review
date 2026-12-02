@@ -8,46 +8,53 @@ setup() {
   fi
 }
 
-@test "project config applies agents and timeout" {
+@test "project config applies level, timeout, template, and redact" {
   mkdir -p .ai-review
   cat > .ai-review/config.yaml <<'EOF'
 version: 1
-agents: fast
+level: intenso
 timeout_seconds: 42
 template: pr-review
 redact: true
 EOF
   run ai_review --dry-run <<< "hello"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"- qwen:"* ]]
-  [[ "$output" != *"- gemini:"* ]]
+  [[ "$output" == *"service level: intense"* ]]
+  [[ "$output" == *"- kimi:"* ]]
   [[ "$output" == *"timeout: 42s"* ]]
   [[ "$output" == *"template: pr-review"* ]]
   [[ "$output" == *"redact: yes"* ]]
 }
 
-@test "CLI -a overrides config agents" {
+@test "CLI -l overrides config level" {
   mkdir -p .ai-review
   cat > .ai-review/config.yaml <<'EOF'
 version: 1
-agents: fast
+level: fast
 EOF
-  run ai_review --dry-run -a balanced -s "OK" <<< "hello"
+  run ai_review --dry-run -l padrao -s "OK" <<< "hello"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"- gemini:"* ]]
-  [[ "$output" == *"- qwen:"* ]]
+  [[ "$output" == *"service level: standard"* ]]
+  [[ "$output" == *"- codex:"* ]]
+  [[ "$output" == *"- claude:"* ]]
+  [[ "$output" == *"- agy:"* ]]
 }
 
-@test "YAML agents list is accepted" {
+@test "YAML agents list and model overrides are accepted" {
   mkdir -p .ai-review
   cat > .ai-review/config.yaml <<'EOF'
 version: 1
 agents:
-  - qwen
-  - gemini
+  - codex
+  - kimi
+models:
+  codex: gpt-6.2-sol
+effort:
+  codex: medium
 EOF
   run ai_review --dry-run -s "OK" <<< "hello"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"- qwen:"* ]]
-  [[ "$output" == *"- gemini:"* ]]
+  [[ "$output" == *"- codex: model=gpt-6.2-sol effort=medium"* ]]
+  [[ "$output" == *"- kimi:"* ]]
+  [[ "$output" != *"- claude:"* ]]
 }

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "--version" ]]; then
+  echo "1.5.21-mock"
+  exit 0
+fi
+echo "mock agy review OK"
+exit 0

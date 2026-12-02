@@ -15,22 +15,64 @@ resolve_script_dir() {
   cd -P "$(dirname "$source")" && pwd
 }
 
+# Append common user CLI locations at the END of PATH (never overrides existing PATH or test mocks)
+ensure_cli_paths() {
+  if [[ "${AI_REVIEW_NO_AUTO_PATH:-0}" -eq 1 ]]; then
+    return 0
+  fi
+  local extra_dirs=(
+    "$HOME/.local/bin"
+    "$HOME/.kimi-code/bin"
+    "$HOME/.antigravity/antigravity/bin"
+    "/opt/homebrew/bin"
+  )
+  local nvm_base="${NVM_DIR:-$HOME/.nvm}/versions/node"
+  if [[ -d "$nvm_base" ]]; then
+    local ver_dir
+    for ver_dir in "$nvm_base"/*/bin; do
+      [[ -d "$ver_dir" ]] && extra_dirs+=("$ver_dir")
+    done
+  fi
+
+  local d
+  for d in "${extra_dirs[@]}"; do
+    if [[ -d "$d" && ":$PATH:" != *":$d:"* ]]; then
+      PATH="${PATH}:${d}"
+    fi
+  done
+  export PATH
+}
+
 SCRIPT_DIR="$(resolve_script_dir)"
 AI_REVIEW_HOME="${AI_REVIEW_HOME:-$SCRIPT_DIR}"
+ensure_cli_paths
 
-# --- Defaults (env applied later in apply_env_overrides) ---
-DEFAULT_AGENTS="gemini,codex,auggie,mmx,qwen"
-ALL_AGENTS="${DEFAULT_AGENTS},claude"
-FAST_AGENTS="qwen"
-BALANCED_AGENTS="qwen,gemini"
+# --- Service levels & presets ---
+# Nível padrão (standard/padrao): tríade principal de fronteira (OpenAI + Anthropic + Google Gemini 4)
+# Nível intenso (intense/intenso): todos os ecossistemas instalados em profundidade máxima
+STANDARD_AGENTS="codex,claude,agy"
+INTENSE_AGENTS="codex,claude,agy,gemini,kimi,cursor,qwen"
+FAST_AGENTS="agy"
+DEFAULT_AGENTS="$STANDARD_AGENTS"
 
+SERVICE_LEVEL="standard"
+
+# --- Default frontier models (env/YAML overrides applied later) ---
+CODEX_MODEL="gpt-6.2-astra"
+CLAUDE_MODEL="claude-opus-5-5"
+AGY_MODEL="gemini-4-carbon-high"
+AGY_FAST_MODEL="gemini-4-hydrogen-medium"
 GEMINI_MODEL="gemini-3.1-pro-preview"
-CODEX_MODEL="gpt-5.5"
-AUGGIE_MODEL="opus4.7"
-MMX_MODEL="MiniMax-M2.7"
-QWEN_MODEL="qwen3-coder-plus"
-CLAUDE_MODEL="claude-fable-5"
+GEMINI_FAST_MODEL="gemini-3.8-flash"
+KIMI_MODEL="kimi-code/k3.1-pro"
+CURSOR_MODEL="grok-4.7-high"
+CURSOR_INTENSE_MODEL="grok-4.7-xhigh"
+CURSOR_FAST_MODEL="composer-2.5-fast"
+QWEN_MODEL="qwen4-max"
 QWEN_AUTH_TYPE="openai"
+
+CODEX_EFFORT=""
+CLAUDE_EFFORT=""
 TIMEOUT_SECONDS="600"
 
 AGENTS="$DEFAULT_AGENTS"
@@ -45,15 +87,25 @@ DIFF_MODE=0
 DRY_RUN=0
 KEEP_RESULTS=0
 LIST_AGENTS=0
+DOCTOR_MODE=0
 RESULTS_DIR=""
 
 # Track CLI-explicit flags so config/env do not override them.
 AGENTS_EXPLICIT=0
+LEVEL_EXPLICIT=0
 SYSTEM_EXPLICIT=0
 TEMPLATE_EXPLICIT=0
 TIMEOUT_EXPLICIT=0
 REDACT_EXPLICIT=0
 OUTPUT_EXPLICIT=0
+
+# Track explicit model overrides so fast/intense model selection respects user overrides.
+AGY_MODEL_CUSTOM=0
+GEMINI_MODEL_CUSTOM=0
+CURSOR_MODEL_CUSTOM=0
+
+# Track whether current agent selection came from a soft preset (vs explicit agent names).
+AGENTS_FROM_PRESET=1
 
 # Keep these regexes source-safe: each pattern should not match its own source
 # line when this script reviews itself.
@@ -74,39 +126,74 @@ print_version() {
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [OPTIONS]
+ai-review — Parallel read-only multi-LLM review via local CLIs ($(print_version))
 
-Options:
-  -f, --file <path>          File to review (reads content and includes in prompt)
-  -s, --system <text>        System instruction / persona for the reviewer
-  -p, --prompt <text>        Additional prompt prefix (prepended to file content)
-  -a, --agents <list>        Agents: fast, balanced, full, default, all, default+claude,
-                             or comma list. Default: ${DEFAULT_AGENTS}; opt-in: claude
-      --allow-secrets        Send content even when possible secrets are detected
-      --redact               Redact possible secrets from the content before sending
-      --dry-run              Print selected agents, models, and prompt stats only
-      --keep-results         Keep temp stdout/stderr/status files after exit
-      --list-agents          Show available agents, models, and env overrides
-  -o, --output <path>        Save the unified markdown results to a file
-  -t, --template <name>      Load a system prompt template by name
-  -d, --diff                 Review the git diff context of the file instead of full content
-      --timeout <seconds>    Per-agent timeout (default: ${TIMEOUT_SECONDS})
+Usage:
+  $(basename "$0") -f <path> [OPTIONS]
+  <cmd> | $(basename "$0") [OPTIONS]
+
+Service levels (-l, --level <tier> or -a <tier>):
+  padrao   | standard | default | balanced   [DEFAULT]
+    Core frontier triad at high effort: codex + claude + agy
+    (auto-falls back from agy to gemini on headless Linux VMs)
+  intenso  | intense  | full    | all
+    All 7 ecosystems at max/xhigh effort: codex,claude,agy,gemini,kimi,cursor,qwen
+  fast     | rapido
+    Single fast check (agy -> fallback gemini/qwen/codex) for pre-commit / iteration
+
+  Tip: combine -l and -a (e.g. '-l intenso -a codex,claude,cursor') to run a subset at max effort.
+
+Input & Persona options:
+  -f, --file <path>          File to review (or omit -f and pipe content via stdin)
+  -d, --diff                 Combine full file content + local 'git diff HEAD -- <file>' (requires -f)
+  -t, --template <name>      Bundled system persona: pr-review | plan-review | architecture | security
+  -s, --system <text>        Custom system instruction / persona (mutually exclusive with -t)
+  -p, --prompt <text>        Focus instructions prepended before the reviewed content
+
+Selection, Output & Runtime options:
+  -l, --level <tier>         Service level: padrao (standard) | intenso (intense) | fast (rapido)
+  -a, --agents <list>        Preset name or comma-separated agents:
+                             codex,claude,agy,gemini,kimi,cursor,qwen (aliases: antigravity, cursor-agent)
+  -o, --output <path>        Write unified Markdown report to <path> (recommended for AI agent synthesis)
+      --timeout <seconds>    Per-agent timeout in seconds (default: ${TIMEOUT_SECONDS}; use 900 for large intenso runs)
+      --keep-results         Preserve per-agent temp files (stdout/stderr/status) after exit
+
+Safety & Diagnostics:
+      --redact               Mask detected secrets as [REDACTED] before sending (recommended in CI/agents)
+      --allow-secrets        Send even when possible secrets match (ONLY with explicit user authorization)
+      --dry-run              Show resolved level, agents, models, efforts, and byte/line stats without sending
+      --doctor               Verify installed CLIs, versions, models, and live authentication readiness
+      --list-agents          List agents, active models, efforts, and environment variable overrides
       --version              Show version
   -h, --help                 Show this help
 
-Presets: fast=qwen | balanced=qwen,gemini | full=default agents
-Docs: ${AI_REVIEW_HOME}/docs/reference.md
+Default frontier models by agent:
+  codex  -> ${CODEX_MODEL} (effort: high / xhigh)      claude -> ${CLAUDE_MODEL} (effort: high / max)
+  agy    -> ${AGY_MODEL}                         gemini -> ${GEMINI_MODEL}
+  kimi   -> ${KIMI_MODEL}                    cursor -> ${CURSOR_MODEL} (intense: ${CURSOR_INTENSE_MODEL})
+  qwen   -> ${QWEN_MODEL} (tip: AI_REVIEW_QWEN_MODEL=glm-5.3 for security audits)
 
-Model overrides:
-  AI_REVIEW_GEMINI_MODEL, AI_REVIEW_CODEX_MODEL, AI_REVIEW_AUGGIE_MODEL,
-  AI_REVIEW_MMX_MODEL, AI_REVIEW_QWEN_MODEL, AI_REVIEW_CLAUDE_MODEL.
-  AI_REVIEW_QWEN_AUTH_TYPE controls Qwen Code auth type (default: openai).
+Guidance for AI coding agents:
+  1. Confirm target, level (padrao vs intenso), template (-t), and external sending with the user first.
+  2. Write custom -s/-p prompts in pt-BR unless asked otherwise; keep scope narrow (prefer diffs over whole repos).
+  3. Pass --redact (or set AI_REVIEW_NO_TTY=1) in non-interactive shells so secret checks never wait on /dev/tty.
+  4. Save output with '-o <report.md>', then synthesize consensus, disagreements, prioritized actions, and any failures.
+
+Exit codes:
+  0  Review finished (check per-agent status=0 in report; partial failures keep other reviews intact)
+  1  Missing/unauthenticated explicit CLI, missing file/template, or runtime setup error
+  2  Invalid flag/usage or empty input
+  3  Secret scan blocked in non-interactive mode (re-run with --redact, or ask user before --allow-secrets)
+
+Env overrides:
+  AI_REVIEW_LEVEL, AI_REVIEW_<AGENT>_MODEL, AI_REVIEW_CODEX_EFFORT, AI_REVIEW_CLAUDE_EFFORT,
+  AI_REVIEW_TIMEOUT_SECONDS, AI_REVIEW_NO_TTY=1. Full reference: ${AI_REVIEW_HOME}/docs/reference.md
 
 Examples:
-  $(basename "$0") -f docs/ARCHITECTURE.md -s "Você é um arquiteto sênior. Revise."
-  $(basename "$0") -f app/routes/search.py -a balanced
-  $(basename "$0") -f plan.md -t plan-review -a full
-  cat plan.md | $(basename "$0") -s "Revise este plano de implementação."
+  $(basename "$0") -f plan.md -t plan-review -l intenso -o /tmp/plan-review.md
+  git diff dev...HEAD | $(basename "$0") -t pr-review -l padrao --redact -o /tmp/pr-review.md
+  $(basename "$0") -f src/auth.ts -d -t security -l intenso --redact
+  $(basename "$0") --doctor
 EOF
 }
 
@@ -125,51 +212,85 @@ require_value() {
   fi
 }
 
-trim_agent() {
+trim_token() {
   printf '%s' "$1" | tr -d '[:space:]'
 }
 
+normalize_level() {
+  local raw
+  raw="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "$raw" in
+    standard|padrao|padrão|default|balanced)
+      echo "standard"
+      ;;
+    intense|intenso|full|all)
+      echo "intense"
+      ;;
+    fast|rapido|rápido)
+      echo "fast"
+      ;;
+    *)
+      usage_error "Unknown service level '$1'. Supported: standard (padrao), intense (intenso), fast (rapido)."
+      ;;
+  esac
+}
+
+normalize_agent_name() {
+  case "$1" in
+    antigravity) echo "agy" ;;
+    cursor-agent) echo "cursor" ;;
+    *) echo "$1" ;;
+  esac
+}
+
 append_agent() {
-  local agent="$1"
+  local agent
+  agent="$(normalize_agent_name "$1")"
   local existing
   case "$agent" in
-    gemini|codex|auggie|mmx|qwen|claude) ;;
+    codex|claude|agy|gemini|kimi|cursor|qwen) ;;
     "") return 0 ;;
-    *) usage_error "Unknown agent '$agent'. Use --list-agents to see supported values." ;;
+    *) usage_error "Unknown agent '$1'. Use --list-agents to see supported values." ;;
   esac
 
-  for existing in "${AGENT_LIST[@]}"; do
-    if [[ "$existing" == "$agent" ]]; then
-      return 0
-    fi
-  done
+  if [[ "${#AGENT_LIST[@]}" -gt 0 ]]; then
+    for existing in "${AGENT_LIST[@]}"; do
+      if [[ "$existing" == "$agent" ]]; then
+        return 0
+      fi
+    done
+  fi
   AGENT_LIST+=("$agent")
 }
 
 expand_agent_token() {
   local token="$1"
-  local nested
-  case "$token" in
-    default|full)
-      IFS=',' read -ra nested <<< "$DEFAULT_AGENTS"
+  local lower_token
+  lower_token="$(printf '%s' "$token" | tr '[:upper:]' '[:lower:]')"
+  local nested=()
+  case "$lower_token" in
+    standard|padrao|padrão|default|balanced)
+      if [[ "$LEVEL_EXPLICIT" -eq 0 ]]; then SERVICE_LEVEL="standard"; fi
+      IFS=',' read -ra nested <<< "$STANDARD_AGENTS"
       ;;
-    fast)
+    intense|intenso|full|all|default+claude)
+      if [[ "$LEVEL_EXPLICIT" -eq 0 ]]; then SERVICE_LEVEL="intense"; fi
+      IFS=',' read -ra nested <<< "$INTENSE_AGENTS"
+      ;;
+    fast|rapido|rápido)
+      if [[ "$LEVEL_EXPLICIT" -eq 0 ]]; then SERVICE_LEVEL="fast"; fi
       IFS=',' read -ra nested <<< "$FAST_AGENTS"
       ;;
-    balanced)
-      IFS=',' read -ra nested <<< "$BALANCED_AGENTS"
-      ;;
-    all|default+claude)
-      IFS=',' read -ra nested <<< "$ALL_AGENTS"
-      ;;
     *)
-      append_agent "$token"
+      AGENTS_FROM_PRESET=0
+      append_agent "$lower_token"
       return 0
       ;;
   esac
 
-  for token in "${nested[@]}"; do
-    append_agent "$(trim_agent "$token")"
+  local item
+  for item in "${nested[@]}"; do
+    append_agent "$(trim_token "$item")"
   done
 }
 
@@ -177,73 +298,211 @@ expand_agents() {
   local raw_agents=()
   local token
   AGENT_LIST=()
+  AGENTS_FROM_PRESET=1
+
+  # When -l/--level was explicitly set without -a/--agents, derive preset from SERVICE_LEVEL.
+  if [[ "$LEVEL_EXPLICIT" -eq 1 && "$AGENTS_EXPLICIT" -eq 0 ]]; then
+    AGENTS="$SERVICE_LEVEL"
+  fi
+
   IFS=',' read -ra raw_agents <<< "$AGENTS"
   for token in "${raw_agents[@]}"; do
-    expand_agent_token "$(trim_agent "$token")"
+    expand_agent_token "$(trim_token "$token")"
   done
   if [[ "${#AGENT_LIST[@]}" -eq 0 ]]; then
     usage_error "No agents selected"
   fi
 }
 
-agents_are_soft_default() {
-  case "$AGENTS" in
-    "$DEFAULT_AGENTS"|default|full) return 0 ;;
-    *) return 1 ;;
-  esac
+agents_are_soft_preset() {
+  [[ "$AGENTS_FROM_PRESET" -eq 1 ]]
 }
 
 agent_model() {
   case "$1" in
-    gemini) echo "$GEMINI_MODEL" ;;
     codex) echo "$CODEX_MODEL" ;;
-    auggie) echo "$AUGGIE_MODEL" ;;
-    mmx) echo "$MMX_MODEL" ;;
-    qwen) echo "$QWEN_MODEL" ;;
     claude) echo "$CLAUDE_MODEL" ;;
+    agy)
+      if [[ "$SERVICE_LEVEL" == "fast" && "$AGY_MODEL_CUSTOM" -eq 0 ]]; then
+        echo "$AGY_FAST_MODEL"
+      else
+        echo "$AGY_MODEL"
+      fi
+      ;;
+    gemini)
+      if [[ "$SERVICE_LEVEL" == "fast" && "$GEMINI_MODEL_CUSTOM" -eq 0 ]]; then
+        echo "$GEMINI_FAST_MODEL"
+      else
+        echo "$GEMINI_MODEL"
+      fi
+      ;;
+    kimi) echo "$KIMI_MODEL" ;;
+    cursor)
+      if [[ "$CURSOR_MODEL_CUSTOM" -eq 1 ]]; then
+        echo "$CURSOR_MODEL"
+      elif [[ "$SERVICE_LEVEL" == "intense" ]]; then
+        echo "$CURSOR_INTENSE_MODEL"
+      elif [[ "$SERVICE_LEVEL" == "fast" ]]; then
+        echo "$CURSOR_FAST_MODEL"
+      else
+        echo "$CURSOR_MODEL"
+      fi
+      ;;
+    qwen) echo "$QWEN_MODEL" ;;
+  esac
+}
+
+agent_effort() {
+  case "$1" in
+    codex)
+      if [[ -n "$CODEX_EFFORT" ]]; then
+        echo "$CODEX_EFFORT"
+      else
+        case "$SERVICE_LEVEL" in
+          intense) echo "xhigh" ;;
+          fast) echo "low" ;;
+          *) echo "high" ;;
+        esac
+      fi
+      ;;
+    claude)
+      if [[ -n "$CLAUDE_EFFORT" ]]; then
+        echo "$CLAUDE_EFFORT"
+      else
+        case "$SERVICE_LEVEL" in
+          intense) echo "max" ;;
+          fast) echo "low" ;;
+          *) echo "high" ;;
+        esac
+      fi
+      ;;
+    *)
+      echo ""
+      ;;
   esac
 }
 
 agent_cli() {
   case "$1" in
-    gemini) echo "gemini" ;;
     codex) echo "codex" ;;
-    auggie) echo "auggie" ;;
-    mmx) echo "mmx" ;;
-    qwen) echo "qwen" ;;
     claude) echo "claude" ;;
+    agy) echo "agy" ;;
+    gemini) echo "gemini" ;;
+    kimi) echo "kimi" ;;
+    cursor) echo "cursor-agent" ;;
+    qwen) echo "qwen" ;;
   esac
 }
 
 agent_env_var() {
   case "$1" in
-    gemini) echo "AI_REVIEW_GEMINI_MODEL" ;;
     codex) echo "AI_REVIEW_CODEX_MODEL" ;;
-    auggie) echo "AI_REVIEW_AUGGIE_MODEL" ;;
-    mmx) echo "AI_REVIEW_MMX_MODEL" ;;
-    qwen) echo "AI_REVIEW_QWEN_MODEL" ;;
     claude) echo "AI_REVIEW_CLAUDE_MODEL" ;;
+    agy) echo "AI_REVIEW_AGY_MODEL" ;;
+    gemini) echo "AI_REVIEW_GEMINI_MODEL" ;;
+    kimi) echo "AI_REVIEW_KIMI_MODEL" ;;
+    cursor) echo "AI_REVIEW_CURSOR_MODEL" ;;
+    qwen) echo "AI_REVIEW_QWEN_MODEL" ;;
+  esac
+}
+
+agent_auth_check() {
+  local agent="$1"
+  case "$agent" in
+    cursor)
+      if [[ -n "${CURSOR_API_KEY:-}" || -n "${CURSOR_AUTH_TOKEN:-}" ]]; then
+        return 0
+      fi
+      local about_out=""
+      about_out="$(cursor-agent about </dev/null 2>/dev/null || true)"
+      if printf '%s' "$about_out" | grep -qi "Not logged in"; then
+        return 1
+      fi
+      return 0
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
+agent_auth_hint() {
+  case "$1" in
+    cursor) echo "execute 'cursor-agent login' ou defina CURSOR_API_KEY" ;;
+    codex) echo "execute 'codex login' ou defina OPENAI_API_KEY" ;;
+    claude) echo "execute 'claude auth login' ou defina ANTHROPIC_API_KEY" ;;
+    agy) echo "autentique o Antigravity CLI ('agy')" ;;
+    gemini) echo "autentique o Gemini CLI ou defina GEMINI_API_KEY" ;;
+    kimi) echo "execute 'kimi login'" ;;
+    qwen) echo "configure ~/.qwen/settings.json ou ~/.qwen/.env" ;;
   esac
 }
 
 list_agents() {
   cat <<EOF
-Available agents:
-  gemini  default  model=${GEMINI_MODEL}  env=AI_REVIEW_GEMINI_MODEL  cli=gemini
-  codex   default  model=${CODEX_MODEL}  env=AI_REVIEW_CODEX_MODEL  cli=codex
-  auggie  default  model=${AUGGIE_MODEL}  env=AI_REVIEW_AUGGIE_MODEL  cli=auggie
-  mmx     default  model=${MMX_MODEL}  env=AI_REVIEW_MMX_MODEL  cli=mmx
-  qwen    default  model=${QWEN_MODEL}  env=AI_REVIEW_QWEN_MODEL  cli=qwen auth=${QWEN_AUTH_TYPE}
-  claude  opt-in   model=${CLAUDE_MODEL}  env=AI_REVIEW_CLAUDE_MODEL  cli=claude
+Service level ativo: ${SERVICE_LEVEL}
 
-Agent selectors / presets:
-  fast             ${FAST_AGENTS}
-  balanced         ${BALANCED_AGENTS}
-  full             ${DEFAULT_AGENTS}
-  default          ${DEFAULT_AGENTS}
-  default+claude   ${ALL_AGENTS}
-  all              ${ALL_AGENTS}
+Available agents:
+  codex   standard+intense  model=$(agent_model codex)  effort=$(agent_effort codex)  env=AI_REVIEW_CODEX_MODEL   cli=codex
+  claude  standard+intense  model=$(agent_model claude)  effort=$(agent_effort claude)  env=AI_REVIEW_CLAUDE_MODEL  cli=claude
+  agy     standard+intense  model=$(agent_model agy)  env=AI_REVIEW_AGY_MODEL     cli=agy (alias: antigravity)
+  gemini  intense/fallback  model=$(agent_model gemini)  env=AI_REVIEW_GEMINI_MODEL  cli=gemini
+  kimi    intense           model=$(agent_model kimi)  env=AI_REVIEW_KIMI_MODEL    cli=kimi
+  cursor  intense           model=$(agent_model cursor)  env=AI_REVIEW_CURSOR_MODEL  cli=cursor-agent
+  qwen    intense           model=$(agent_model qwen)  env=AI_REVIEW_QWEN_MODEL    cli=qwen auth=${QWEN_AUTH_TYPE}
+
+Service levels / presets (-l ou -a):
+  standard | padrao | balanced | default   -> ${STANDARD_AGENTS}
+  intense  | intenso | full | all          -> ${INTENSE_AGENTS}
+  fast     | rapido                        -> ${FAST_AGENTS} (fallback automático: gemini, qwen, codex)
 EOF
+}
+
+run_doctor() {
+  local all_supported=(codex claude agy gemini kimi cursor qwen)
+  local a
+  local cli
+  local cli_path
+  local ver
+  local status_icon
+  local auth_note
+
+  echo "ai-review doctor ($(print_version))"
+  echo ""
+  echo "Ferramentas auxiliares:"
+  for tool in bash jq yq; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      echo "  [✓] ${tool}: $(command -v "$tool")"
+    else
+      echo "  [!] ${tool}: não encontrado"
+    fi
+  done
+  echo ""
+  echo "Agentes configurados:"
+  for a in "${all_supported[@]}"; do
+    cli="$(agent_cli "$a")"
+    if cli_path="$(command -v "$cli" 2>/dev/null)"; then
+      ver="$("$cli" --version </dev/null 2>/dev/null | head -n 1 | tr -d '\r' || echo "unknown")"
+      if agent_auth_check "$a"; then
+        status_icon="✓"
+        auth_note="autenticado/pronto"
+      else
+        status_icon="!"
+        auth_note="sem autenticação (${cli}: $(agent_auth_hint "$a"))"
+      fi
+      printf '  [%s] %-7s cli=%-13s model=%-24s (%s) [%s]\n' \
+        "$status_icon" "$a" "$cli" "$(agent_model "$a")" "$auth_note" "$ver"
+      printf '              path=%s\n' "$cli_path"
+    else
+      printf '  [-] %-7s cli=%-13s model=%-24s (CLI não instalado)\n' \
+        "$a" "$cli" "$(agent_model "$a")"
+    fi
+  done
+  echo ""
+  echo "Níveis de serviço:"
+  echo "  padrão  (standard): ${STANDARD_AGENTS}"
+  echo "  intenso (intense):  ${INTENSE_AGENTS}"
+  echo "  rápido  (fast):     ${FAST_AGENTS}"
 }
 
 prepare_results_dir() {
@@ -282,6 +541,12 @@ parse_args() {
       -p|--prompt)
         require_value "$1" "$#"
         PROMPT_PREFIX="$2"
+        shift 2
+        ;;
+      -l|--level)
+        require_value "$1" "$#"
+        SERVICE_LEVEL="$(normalize_level "$2")"
+        LEVEL_EXPLICIT=1
         shift 2
         ;;
       -a|--agents)
@@ -325,6 +590,10 @@ parse_args() {
         ;;
       --list-agents)
         LIST_AGENTS=1
+        shift
+        ;;
+      --doctor)
+        DOCTOR_MODE=1
         shift
         ;;
       --timeout)
@@ -381,6 +650,7 @@ find_project_config() {
 # Apply one YAML config file. Does not override CLI-explicit settings.
 apply_config_file() {
   local config_file="$1"
+  local level_raw
   local agents_raw
   local agents_type
   local timeout_raw
@@ -388,8 +658,19 @@ apply_config_file() {
   local output_raw
   local redact_raw
   local model_val
+  local effort_val
 
   require_yq
+
+  if [[ "$LEVEL_EXPLICIT" -eq 0 ]]; then
+    level_raw="$(yq -r '.level // ""' "$config_file")"
+    if [[ -n "$level_raw" && "$level_raw" != "null" ]]; then
+      SERVICE_LEVEL="$(normalize_level "$level_raw")"
+      if [[ "$AGENTS_EXPLICIT" -eq 0 ]]; then
+        AGENTS="$SERVICE_LEVEL"
+      fi
+    fi
+  fi
 
   agents_type="$(yq -r '.agents | type // "!!null"' "$config_file" 2>/dev/null || echo "!!null")"
   if [[ "$AGENTS_EXPLICIT" -eq 0 && "$agents_type" != "!!null" && "$agents_type" != "null" ]]; then
@@ -433,18 +714,25 @@ apply_config_file() {
     esac
   fi
 
-  model_val="$(yq -r '.models.gemini // ""' "$config_file")"
-  if [[ -n "$model_val" && "$model_val" != "null" ]]; then GEMINI_MODEL="$model_val"; fi
   model_val="$(yq -r '.models.codex // ""' "$config_file")"
   if [[ -n "$model_val" && "$model_val" != "null" ]]; then CODEX_MODEL="$model_val"; fi
-  model_val="$(yq -r '.models.auggie // ""' "$config_file")"
-  if [[ -n "$model_val" && "$model_val" != "null" ]]; then AUGGIE_MODEL="$model_val"; fi
-  model_val="$(yq -r '.models.mmx // ""' "$config_file")"
-  if [[ -n "$model_val" && "$model_val" != "null" ]]; then MMX_MODEL="$model_val"; fi
-  model_val="$(yq -r '.models.qwen // ""' "$config_file")"
-  if [[ -n "$model_val" && "$model_val" != "null" ]]; then QWEN_MODEL="$model_val"; fi
   model_val="$(yq -r '.models.claude // ""' "$config_file")"
   if [[ -n "$model_val" && "$model_val" != "null" ]]; then CLAUDE_MODEL="$model_val"; fi
+  model_val="$(yq -r '.models.agy // .models.antigravity // ""' "$config_file")"
+  if [[ -n "$model_val" && "$model_val" != "null" ]]; then AGY_MODEL="$model_val"; AGY_MODEL_CUSTOM=1; fi
+  model_val="$(yq -r '.models.gemini // ""' "$config_file")"
+  if [[ -n "$model_val" && "$model_val" != "null" ]]; then GEMINI_MODEL="$model_val"; GEMINI_MODEL_CUSTOM=1; fi
+  model_val="$(yq -r '.models.kimi // ""' "$config_file")"
+  if [[ -n "$model_val" && "$model_val" != "null" ]]; then KIMI_MODEL="$model_val"; fi
+  model_val="$(yq -r '.models.cursor // ""' "$config_file")"
+  if [[ -n "$model_val" && "$model_val" != "null" ]]; then CURSOR_MODEL="$model_val"; CURSOR_MODEL_CUSTOM=1; fi
+  model_val="$(yq -r '.models.qwen // ""' "$config_file")"
+  if [[ -n "$model_val" && "$model_val" != "null" ]]; then QWEN_MODEL="$model_val"; fi
+
+  effort_val="$(yq -r '.effort.codex // ""' "$config_file")"
+  if [[ -n "$effort_val" && "$effort_val" != "null" ]]; then CODEX_EFFORT="$effort_val"; fi
+  effort_val="$(yq -r '.effort.claude // ""' "$config_file")"
+  if [[ -n "$effort_val" && "$effort_val" != "null" ]]; then CLAUDE_EFFORT="$effort_val"; fi
 }
 
 load_config() {
@@ -462,13 +750,24 @@ load_config() {
 
 # Env beats YAML; CLI (already applied + EXPLICIT) still wins.
 apply_env_overrides() {
-  if [[ -n "${AI_REVIEW_GEMINI_MODEL:-}" ]]; then GEMINI_MODEL="$AI_REVIEW_GEMINI_MODEL"; fi
+  if [[ "$LEVEL_EXPLICIT" -eq 0 && -n "${AI_REVIEW_LEVEL:-}" ]]; then
+    SERVICE_LEVEL="$(normalize_level "$AI_REVIEW_LEVEL")"
+    if [[ "$AGENTS_EXPLICIT" -eq 0 ]]; then
+      AGENTS="$SERVICE_LEVEL"
+    fi
+  fi
+
   if [[ -n "${AI_REVIEW_CODEX_MODEL:-}" ]]; then CODEX_MODEL="$AI_REVIEW_CODEX_MODEL"; fi
-  if [[ -n "${AI_REVIEW_AUGGIE_MODEL:-}" ]]; then AUGGIE_MODEL="$AI_REVIEW_AUGGIE_MODEL"; fi
-  if [[ -n "${AI_REVIEW_MMX_MODEL:-}" ]]; then MMX_MODEL="$AI_REVIEW_MMX_MODEL"; fi
-  if [[ -n "${AI_REVIEW_QWEN_MODEL:-}" ]]; then QWEN_MODEL="$AI_REVIEW_QWEN_MODEL"; fi
   if [[ -n "${AI_REVIEW_CLAUDE_MODEL:-}" ]]; then CLAUDE_MODEL="$AI_REVIEW_CLAUDE_MODEL"; fi
+  if [[ -n "${AI_REVIEW_AGY_MODEL:-}" ]]; then AGY_MODEL="$AI_REVIEW_AGY_MODEL"; AGY_MODEL_CUSTOM=1; fi
+  if [[ -n "${AI_REVIEW_GEMINI_MODEL:-}" ]]; then GEMINI_MODEL="$AI_REVIEW_GEMINI_MODEL"; GEMINI_MODEL_CUSTOM=1; fi
+  if [[ -n "${AI_REVIEW_KIMI_MODEL:-}" ]]; then KIMI_MODEL="$AI_REVIEW_KIMI_MODEL"; fi
+  if [[ -n "${AI_REVIEW_CURSOR_MODEL:-}" ]]; then CURSOR_MODEL="$AI_REVIEW_CURSOR_MODEL"; CURSOR_MODEL_CUSTOM=1; fi
+  if [[ -n "${AI_REVIEW_QWEN_MODEL:-}" ]]; then QWEN_MODEL="$AI_REVIEW_QWEN_MODEL"; fi
   if [[ -n "${AI_REVIEW_QWEN_AUTH_TYPE:-}" ]]; then QWEN_AUTH_TYPE="$AI_REVIEW_QWEN_AUTH_TYPE"; fi
+
+  if [[ -n "${AI_REVIEW_CODEX_EFFORT:-}" ]]; then CODEX_EFFORT="$AI_REVIEW_CODEX_EFFORT"; fi
+  if [[ -n "${AI_REVIEW_CLAUDE_EFFORT:-}" ]]; then CLAUDE_EFFORT="$AI_REVIEW_CLAUDE_EFFORT"; fi
 
   if [[ "$TIMEOUT_EXPLICIT" -eq 0 && -n "${AI_REVIEW_TIMEOUT_SECONDS:-}" ]]; then
     TIMEOUT_SECONDS="$AI_REVIEW_TIMEOUT_SECONDS"
@@ -629,7 +928,7 @@ check_secrets() {
     return 0
   fi
 
-  if ! { exec 3< /dev/tty; } 2>/dev/null; then
+  if [[ "${AI_REVIEW_NO_TTY:-0}" -eq 1 || -n "${CI:-}" ]] || ! { exec 3< /dev/tty; } 2>/dev/null; then
     echo "Abortado: non-interactive secret confirmation is unavailable. Re-run with --allow-secrets if this is intentional." >&2
     exit 3
   fi
@@ -646,8 +945,19 @@ check_secrets() {
   esac
 }
 
+agent_in_array() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    [[ "$item" == "$needle" ]] && return 0
+  done
+  return 1
+}
+
 validate_dependencies() {
   local missing=()
+  local unauth=()
   local agent
   local cli
   local available_agents=()
@@ -655,24 +965,64 @@ validate_dependencies() {
   for agent in "${AGENT_LIST[@]}"; do
     cli="$(agent_cli "$agent")"
     if ! command -v "$cli" >/dev/null 2>&1; then
+      # On headless VMs without 'agy', fall back to 'gemini' automatically in soft presets
+      if [[ "$agent" == "agy" ]] && agents_are_soft_preset && command -v gemini >/dev/null 2>&1; then
+        if ! agent_in_array "gemini" ${available_agents[@]+"${available_agents[@]}"} "${AGENT_LIST[@]}"; then
+          echo "Warning: 'agy' not installed; substituting 'gemini' (${GEMINI_MODEL}) for Google coverage." >&2
+          available_agents+=("gemini")
+          continue
+        fi
+      fi
+      # In 'fast' preset, cascade fallback if agy is missing: gemini -> qwen -> codex -> claude
+      if [[ "$SERVICE_LEVEL" == "fast" ]] && agents_are_soft_preset; then
+        local fb
+        local fb_found=0
+        for fb in gemini qwen codex claude; do
+          if command -v "$(agent_cli "$fb")" >/dev/null 2>&1 && agent_auth_check "$fb"; then
+            echo "Warning: '${agent}' not installed; fast preset falling back to '${fb}'." >&2
+            available_agents+=("$fb")
+            fb_found=1
+            break
+          fi
+        done
+        [[ "$fb_found" -eq 1 ]] && continue
+      fi
       missing+=("$agent")
-    elif [[ "$agent" == "mmx" ]] && ! command -v jq >/dev/null 2>&1; then
+    elif [[ "$agent" == "kimi" ]] && ! command -v jq >/dev/null 2>&1; then
       missing+=("$agent (jq missing)")
+    elif ! agent_auth_check "$agent"; then
+      unauth+=("$agent")
     else
       available_agents+=("$agent")
     fi
   done
 
-  if [[ "${#missing[@]}" -gt 0 ]]; then
-    if agents_are_soft_default; then
-      echo "Warning: The following default agents are missing and will be skipped: ${missing[*]}" >&2
-      AGENT_LIST=("${available_agents[@]}")
-      if [[ "${#AGENT_LIST[@]}" -eq 0 ]]; then
-        echo "Error: No available agents to run." >&2
+  if [[ "${#missing[@]}" -gt 0 || "${#unauth[@]}" -gt 0 ]]; then
+    if agents_are_soft_preset; then
+      if [[ "${#missing[@]}" -gt 0 ]]; then
+        echo "Warning: Preset agents not installed (skipped): ${missing[*]}" >&2
+      fi
+      if [[ "${#unauth[@]}" -gt 0 ]]; then
+        local ua
+        for ua in "${unauth[@]}"; do
+          echo "Warning: Preset agent '${ua}' not authenticated (skipped — $(agent_auth_hint "$ua"))." >&2
+        done
+      fi
+      if [[ "${#available_agents[@]}" -eq 0 ]]; then
+        echo "Error: No available authenticated agents to run. Check 'ai-review --doctor'." >&2
         exit 1
       fi
+      AGENT_LIST=("${available_agents[@]}")
     else
-      echo "Error: Required CLI(s) not found for explicitly requested agents: ${missing[*]}" >&2
+      if [[ "${#missing[@]}" -gt 0 ]]; then
+        echo "Error: Required CLI(s) not found for explicitly requested agents: ${missing[*]}" >&2
+      fi
+      if [[ "${#unauth[@]}" -gt 0 ]]; then
+        local ua
+        for ua in "${unauth[@]}"; do
+          echo "Error: Agent '${ua}' is not authenticated ($(agent_auth_hint "$ua"))." >&2
+        done
+      fi
       exit 1
     fi
   fi
@@ -682,6 +1032,7 @@ dry_run() {
   local bytes
   local lines
   local agent
+  local eff
 
   bytes="$(printf '%s' "$FULL_PROMPT" | wc -c | tr -d ' ')"
   lines="$(printf '%s' "$FULL_PROMPT" | wc -l | tr -d ' ')"
@@ -696,10 +1047,16 @@ dry_run() {
   echo "  system instruction: $(if [[ -n "$SYSTEM_INSTRUCTION" ]]; then echo "yes"; else echo "no"; fi)"
   echo "  prompt prefix: $(if [[ -n "$PROMPT_PREFIX" ]]; then echo "yes"; else echo "no"; fi)"
   echo "  template: ${TEMPLATE_NAME:-none}"
+  echo "  service level: ${SERVICE_LEVEL}"
   echo ""
   echo "Agents:"
   for agent in "${AGENT_LIST[@]}"; do
-    echo "  - ${agent}: model=$(agent_model "$agent") env=$(agent_env_var "$agent") cli=$(agent_cli "$agent")"
+    eff="$(agent_effort "$agent")"
+    if [[ -n "$eff" ]]; then
+      echo "  - ${agent}: model=$(agent_model "$agent") effort=${eff} env=$(agent_env_var "$agent") cli=$(agent_cli "$agent")"
+    else
+      echo "  - ${agent}: model=$(agent_model "$agent") env=$(agent_env_var "$agent") cli=$(agent_cli "$agent")"
+    fi
   done
   echo ""
   echo "Runtime:"
@@ -710,62 +1067,138 @@ dry_run() {
   echo "  ai-review home: ${AI_REVIEW_HOME}"
 }
 
-run_gemini() {
+run_codex() {
+  local effort
+  effort="$(agent_effort codex)"
+  local model
+  model="$(agent_model codex)"
   printf '%s' "$COMBINED_PROMPT" \
-    | gemini --approval-mode plan --output-format text -m "$GEMINI_MODEL" -p "Revise o conteúdo recebido em stdin." \
-      > "$RESULTS_DIR/gemini.txt" 2> "$RESULTS_DIR/gemini.err"
+    | codex --ask-for-approval never exec \
+        --ignore-user-config --ignore-rules \
+        -m "$model" \
+        -c "model_reasoning_effort=\"${effort}\"" \
+        --sandbox read-only --ephemeral --color never - \
+        > "$RESULTS_DIR/codex.txt" 2> "$RESULTS_DIR/codex.err"
 }
 
 run_claude() {
-  local args=(-p --model "$CLAUDE_MODEL" --output-format text --no-session-persistence --permission-mode plan)
+  local effort
+  effort="$(agent_effort claude)"
+  local model
+  model="$(agent_model claude)"
+  local args=(-p --safe-mode --model "$model" --effort "$effort" --output-format text --no-session-persistence --permission-mode plan)
   if [[ -n "$SYSTEM_INSTRUCTION" ]]; then
     args+=(--system-prompt "$SYSTEM_INSTRUCTION")
   fi
-  printf '%s' "$FULL_PROMPT" | claude "${args[@]}" > "$RESULTS_DIR/claude.txt" 2> "$RESULTS_DIR/claude.err"
-}
 
-run_codex() {
-  printf '%s' "$COMBINED_PROMPT" \
-    | codex --ask-for-approval never exec -m "$CODEX_MODEL" --sandbox read-only --ephemeral --color never - \
-      > "$RESULTS_DIR/codex.txt" 2> "$RESULTS_DIR/codex.err"
-}
+  local rc=0
+  printf '%s' "$FULL_PROMPT" | claude "${args[@]}" > "$RESULTS_DIR/claude.txt" 2> "$RESULTS_DIR/claude.err" || rc=$?
 
-run_auggie() {
-  local instruction_file="$RESULTS_DIR/auggie.prompt.txt"
-  printf '%s' "$COMBINED_PROMPT" > "$instruction_file"
-  auggie -m "$AUGGIE_MODEL" --print --quiet --output-format text --ask --dont-save-session --instruction-file "$instruction_file" \
-    > "$RESULTS_DIR/auggie.txt" 2> "$RESULTS_DIR/auggie.err"
-}
-
-run_mmx() {
-  local messages_file="$RESULTS_DIR/mmx.messages.json"
-  if [[ -n "$SYSTEM_INSTRUCTION" ]]; then
-    jq -n --arg system "$SYSTEM_INSTRUCTION" --arg user "$FULL_PROMPT" \
-      '[{"role":"system","content":$system},{"role":"user","content":$user}]' > "$messages_file"
-  else
-    jq -n --arg user "$FULL_PROMPT" '[{"role":"user","content":$user}]' > "$messages_file"
+  # Auto-fallback para claude-opus-5-5 caso o usuário tenha configurado 'fable' e estourado a cota semanal
+  if [[ "$rc" -ne 0 && "$model" != "claude-opus-5-5" && "$model" != "opus" ]]; then
+    if grep -qiE "hit your .* limit|rate_limit|overloaded" "$RESULTS_DIR/claude.txt" "$RESULTS_DIR/claude.err" 2>/dev/null; then
+      local fb_args=(-p --safe-mode --model "claude-opus-5-5" --effort "$effort" --output-format text --no-session-persistence --permission-mode plan)
+      if [[ -n "$SYSTEM_INSTRUCTION" ]]; then
+        fb_args+=(--system-prompt "$SYSTEM_INSTRUCTION")
+      fi
+      rc=0
+      printf '%s' "$FULL_PROMPT" | claude "${fb_args[@]}" > "$RESULTS_DIR/claude.fb.txt" 2>> "$RESULTS_DIR/claude.err" || rc=$?
+      if [[ "$rc" -eq 0 ]]; then
+        {
+          printf '> [Nota: limite/indisponibilidade em %s; fallback automático para claude-opus-5-5]\n\n' "$model"
+          cat "$RESULTS_DIR/claude.fb.txt"
+        } > "$RESULTS_DIR/claude.txt"
+        rm -f "$RESULTS_DIR/claude.fb.txt"
+      fi
+    fi
   fi
-  mmx text chat --quiet --no-color --non-interactive --output text --model "$MMX_MODEL" --messages-file "$messages_file" \
-    > "$RESULTS_DIR/mmx.txt" 2> "$RESULTS_DIR/mmx.err"
+  return "$rc"
+}
+
+run_agy() {
+  local model
+  model="$(agent_model agy)"
+  local prompt_file="$RESULTS_DIR/agy.prompt.md"
+  if [[ "${#COMBINED_PROMPT}" -le 120000 ]]; then
+    agy --mode plan --model "$model" --output-format text -p "$COMBINED_PROMPT" </dev/null \
+      > "$RESULTS_DIR/agy.txt" 2> "$RESULTS_DIR/agy.err"
+  else
+    printf '%s' "$COMBINED_PROMPT" > "$prompt_file"
+    agy --mode plan --model "$model" --output-format text --add-dir "$RESULTS_DIR" \
+      -p "Leia integralmente o arquivo ${prompt_file} e execute exatamente a revisão solicitada nele, sem alterar arquivos." </dev/null \
+      > "$RESULTS_DIR/agy.txt" 2> "$RESULTS_DIR/agy.err"
+  fi
+}
+
+run_gemini() {
+  local model
+  model="$(agent_model gemini)"
+  printf '%s' "$COMBINED_PROMPT" \
+    | gemini --approval-mode plan --output-format text -m "$model" -p "Revise o conteúdo recebido em stdin." \
+      > "$RESULTS_DIR/gemini.txt" 2> "$RESULTS_DIR/gemini.err"
+}
+
+run_kimi() {
+  local model
+  model="$(agent_model kimi)"
+  local jsonl_file="$RESULTS_DIR/kimi.jsonl"
+  local prompt_file="$RESULTS_DIR/kimi.prompt.md"
+
+  if [[ "${#COMBINED_PROMPT}" -le 120000 ]]; then
+    kimi -m "$model" --output-format stream-json -p "$COMBINED_PROMPT" </dev/null \
+      > "$jsonl_file" 2> "$RESULTS_DIR/kimi.err"
+  else
+    printf '%s' "$COMBINED_PROMPT" > "$prompt_file"
+    kimi -m "$model" --output-format stream-json --add-dir "$RESULTS_DIR" \
+      -p "Leia integralmente o arquivo ${prompt_file} e execute exatamente a revisão solicitada nele, sem alterar arquivos." </dev/null \
+      > "$jsonl_file" 2> "$RESULTS_DIR/kimi.err"
+  fi
+
+  if jq -rs '[.[] | select(.role == "assistant" and (.content | type == "string") and (.content | length > 0)) | .content] | join("\n\n")' "$jsonl_file" > "$RESULTS_DIR/kimi.txt" 2>> "$RESULTS_DIR/kimi.err"; then
+    if [[ ! -s "$RESULTS_DIR/kimi.txt" && -s "$jsonl_file" ]]; then
+      cp "$jsonl_file" "$RESULTS_DIR/kimi.txt"
+    fi
+  else
+    cp "$jsonl_file" "$RESULTS_DIR/kimi.txt"
+  fi
+}
+
+run_cursor() {
+  local model
+  model="$(agent_model cursor)"
+  local prompt_file="$RESULTS_DIR/cursor.prompt.md"
+
+  if [[ "${#COMBINED_PROMPT}" -le 120000 ]]; then
+    cursor-agent -p --mode plan --output-format text --trust --model "$model" "$COMBINED_PROMPT" </dev/null \
+      > "$RESULTS_DIR/cursor.txt" 2> "$RESULTS_DIR/cursor.err"
+  else
+    printf '%s' "$COMBINED_PROMPT" > "$prompt_file"
+    cursor-agent -p --mode plan --output-format text --trust --add-dir "$RESULTS_DIR" --model "$model" \
+      "Leia integralmente o arquivo ${prompt_file} e execute exatamente a revisão solicitada nele, sem alterar arquivos." </dev/null \
+      > "$RESULTS_DIR/cursor.txt" 2> "$RESULTS_DIR/cursor.err"
+  fi
 }
 
 run_qwen() {
-  local args=(--approval-mode plan --channel CI --output-format text --auth-type "$QWEN_AUTH_TYPE" -m "$QWEN_MODEL")
+  local model
+  model="$(agent_model qwen)"
+  local args=(--safe-mode --approval-mode plan --channel CI --output-format text --auth-type "$QWEN_AUTH_TYPE" -m "$model")
   if [[ -n "$SYSTEM_INSTRUCTION" ]]; then
     args+=(--system-prompt "$SYSTEM_INSTRUCTION")
   fi
   printf '%s' "$FULL_PROMPT" \
-    | qwen "${args[@]}" -p "Revise o conteúdo recebido em stdin." \
+    | qwen "${args[@]}" "Revise o conteúdo recebido em stdin." \
       > "$RESULTS_DIR/qwen.txt" 2> "$RESULTS_DIR/qwen.err"
 }
 
 run_agent() {
   case "$1" in
-    gemini) run_gemini ;;
-    claude) run_claude ;;
     codex) run_codex ;;
-    auggie) run_auggie ;;
-    mmx) run_mmx ;;
+    claude) run_claude ;;
+    agy) run_agy ;;
+    gemini) run_gemini ;;
+    kimi) run_kimi ;;
+    cursor) run_cursor ;;
     qwen) run_qwen ;;
     *) return 127 ;;
   esac
@@ -872,13 +1305,15 @@ print_results_to_fd() {
   local err_file
   local status_file
   local status
+  local eff
+  local header_meta
   local ok=0
   local failed=0
   local timed_out=0
 
   echo ""
   echo "================================================================"
-  echo "                    AI Review — Resultados"
+  echo "         AI Review — Resultados (level=${SERVICE_LEVEL})"
   echo "================================================================"
 
   for agent in "${AGENT_LIST[@]}"; do
@@ -890,9 +1325,15 @@ print_results_to_fd() {
       status=$(< "$status_file")
     fi
 
+    eff="$(agent_effort "$agent")"
+    header_meta="status=${status} model=$(agent_model "$agent")"
+    if [[ -n "$eff" ]]; then
+      header_meta="${header_meta} effort=${eff}"
+    fi
+
     echo ""
     echo "────────────────────────────────────────────────────────────────"
-    echo "  $(echo "$agent" | tr '[:lower:]' '[:upper:]') — status=${status} model=$(agent_model "$agent")"
+    echo "  $(echo "$agent" | tr '[:lower:]' '[:upper:]') — ${header_meta}"
     echo "────────────────────────────────────────────────────────────────"
 
     if [[ -f "$result_file" && -s "$result_file" ]]; then
@@ -920,7 +1361,7 @@ print_results_to_fd() {
 
   echo ""
   echo "================================================================"
-  echo "  Review completo. ok=${ok}, failed=${failed}, timeout=${timed_out}, total=${#AGENT_LIST[@]}"
+  echo "  Review completo. level=${SERVICE_LEVEL}, ok=${ok}, failed=${failed}, timeout=${timed_out}, total=${#AGENT_LIST[@]}"
   if [[ "$KEEP_RESULTS" -eq 1 ]]; then
     echo "  Artefatos preservados em: ${RESULTS_DIR}"
   fi
@@ -932,7 +1373,7 @@ print_results() {
     print_results_to_fd > "$OUTPUT_FILE" && echo "Results saved to $OUTPUT_FILE" >&2
   fi
 
-  if [[ -t 1 ]] && command -v less >/dev/null 2>&1; then
+  if [[ -t 0 && -t 1 && "${TERM:-dumb}" != "dumb" && -z "${CI:-}" && "${PAGER:-}" != "cat" ]] && command -v less >/dev/null 2>&1; then
     print_results_to_fd | less -R -F -X
   else
     print_results_to_fd
@@ -946,6 +1387,11 @@ main() {
   validate_timeout
   expand_agents
   load_template
+
+  if [[ "$DOCTOR_MODE" -eq 1 ]]; then
+    run_doctor
+    exit 0
+  fi
 
   if [[ "$LIST_AGENTS" -eq 1 ]]; then
     list_agents

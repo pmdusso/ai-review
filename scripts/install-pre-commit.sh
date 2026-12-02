@@ -13,7 +13,7 @@ Requires \`ai-review\` on PATH (install via scripts/install.sh).
 
 The hook:
   - runs only when staged files match common code extensions
-  - uses preset \`fast\` (qwen) and \`--redact\`
+  - uses preset \`fast\` and \`--redact\`
   - writes a report to .git/ai-review-precommit.md
   - by default never blocks the commit (\`|| true\`)
 

@@ -6,19 +6,33 @@ load '../helpers/setup'
   run ai_review --help
   [ "$status" -eq 0 ]
   [[ "$output" == *"Usage:"* ]]
+  [[ "$output" == *"--level"* ]]
+  [[ "$output" == *"--doctor"* ]]
 }
 
 @test "--version prints VERSION file" {
   run ai_review --version
   [ "$status" -eq 0 ]
-  [[ "$output" == *"ai-review 0.2.0"* ]]
+  [[ "$output" == *"ai-review 0.3.0"* ]]
 }
 
-@test "--list-agents shows presets" {
+@test "--list-agents shows service levels and active agents" {
   run ai_review --list-agents
   [ "$status" -eq 0 ]
-  [[ "$output" == *"fast"* ]]
-  [[ "$output" == *"balanced"* ]]
-  [[ "$output" == *"full"* ]]
-  [[ "$output" == *"qwen"* ]]
+  [[ "$output" == *"standard"* ]]
+  [[ "$output" == *"intense"* ]]
+  [[ "$output" == *"codex"* ]]
+  [[ "$output" == *"claude"* ]]
+  [[ "$output" == *"agy"* ]]
+  [[ "$output" == *"kimi"* ]]
+  [[ "$output" == *"cursor"* ]]
+}
+
+@test "--doctor reports tools and agents" {
+  run ai_review --doctor
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ai-review doctor"* ]]
+  [[ "$output" == *"codex"* ]]
+  [[ "$output" == *"agy"* ]]
+  [[ "$output" == *"kimi"* ]]
 }

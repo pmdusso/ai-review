@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "--version" ]]; then
+  echo "2026.10.01-mock"
+  exit 0
+fi
+if [[ "${1:-}" == "about" ]]; then
+  if [[ "${MOCK_CURSOR_UNAUTH:-0}" -eq 1 ]]; then
+    echo "User Email          Not logged in"
+  else
+    echo "User Email          mock@example.com"
+  fi
+  exit 0
+fi
+echo "mock cursor review OK"
+exit 0
